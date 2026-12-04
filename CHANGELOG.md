@@ -1,3 +1,24 @@
+# 2026.3.0 (2026-12-04)
+
+Version `2026.3.0` is a major release.
+
+### Notable Changes
+- Support newer caliper files in example for `from_caliper` (#187)
+- Support using Pandas3 (#185)
+
+### Bugfixes
+- fix unit test (#196)
+- Fix timeseries (#195)
+- Prevent duplicate roots registration (#192)
+- Don't aggregate kernel records into hipLaunch parent (#182)
+- Fix flamegraph bug (#189)
+
+### Internal Updates
+- remove pythons <3.11 (#194)
+- Prevent roundtrip message in ipython terminal (#191)
+- Fix docs build (#190)
+- deprecate python 3.7,3.8 (#186)
+
 # 2026.2.0 (2026-10-12)
 
 Version `2026.2.0` is a major release.
