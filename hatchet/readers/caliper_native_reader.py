@@ -22,6 +22,59 @@ def __raise_cali_type_error(msg):
     raise ValueError(msg)
 
 
+# Caliper names an aggregated metric by prefixing the input attribute with the
+# operations applied to it, outermost first (e.g. "min#inclusive#sum#time.duration"
+# is the cross-rank min of the local inclusive sum of time.duration). These tokens
+# modify an operation rather than name one.
+_CALI_OP_MODIFIERS = {"inclusive", "scale"}
+
+
+def _first_valid(x):
+    x = x.dropna()
+    return x.iloc[0] if len(x) else np.nan
+
+
+def _merge_function(column):
+    """Return how to merge a numeric metric over several records of one node.
+
+    A node gets several records when Caliper splits a region's events by another
+    attribute, such as a string attribute set inside the region (e.g. RAJAPerf's
+    "Complexity" on a kernel group region). Each record then holds the metric for
+    one disjoint part of the region's events, and the parts are recombined with
+    the operation Caliper applied to the raw attribute (the innermost operation
+    in the column name): summed metrics add up, while max-, min- and any-reduced
+    values (e.g. "any#any#max#ProblemSize") must not be summed.
+
+    The merge is exact when every outer operation gives the same result whether
+    it runs before or after the merge: the same operation (max of max), any over
+    values that are equal across ranks (any#any#max#ProblemSize), or avg/sum of a
+    sum. Otherwise the outer operation was applied to each record separately and
+    the per-rank values are gone, so no merge is exact with several ranks, e.g.
+    any#min#max#X (the max of per-record minimums is a lower bound) or
+    min#inclusive#sum#time.duration. Merging with the innermost operation is
+    still exact for a single rank.
+    """
+    ops = column.split("#")[:-1]
+    if not ops:
+        return lambda x: x.sum(min_count=1)
+    if ops[0] == "avg.count":
+        # number of ranks that contributed to a cross-rank average
+        return lambda x: x.max()
+    for op in reversed(ops):
+        if op in _CALI_OP_MODIFIERS:
+            continue
+        if op == "max":
+            return lambda x: x.max()
+        if op == "min":
+            return lambda x: x.min()
+        if op == "avg":
+            return lambda x: x.mean()
+        if op == "any":
+            return _first_valid
+        break
+    return lambda x: x.sum(min_count=1)
+
+
 class CaliperNativeReader:
     """Read in a native `.cali` file using Caliper's python reader."""
 
@@ -248,7 +301,7 @@ class CaliperNativeReader:
                 if column in group_cols:
                     pass
                 elif is_numeric_dtype(df_metrics[column].dtype):  # Numeric columns
-                    aggregation_functions[column] = lambda x: x.sum(min_count=1)
+                    aggregation_functions[column] = _merge_function(column)
                 else:  # Non-numeric columns
                     aggregation_functions[column] = lambda x: tuple(set(x))
 

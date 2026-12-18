@@ -1379,3 +1379,18 @@ def perfflowaspectobjectreader_test_file():
     return os.path.join(
         base_dir, "data", "perfflowaspect-object", "object-reader-test1.pfw"
     )
+
+
+@pytest.fixture
+def caliper_rajaperf_string_attr_cali(data_dir, tmpdir):
+    """Builds a temporary directory containing a RAJAPerf (develop, Base_Seq) cali
+    file with the Polybench_ADI (Complexity "N") and Polybench_GEMM (Complexity
+    "N^(3/2)") kernels, so the RAJAPerf and Polybench regions each have one record
+    per Complexity value."""
+    cali_dir = os.path.join(data_dir, "caliper-rajaperf-string-attr-cali")
+    cali_file = os.path.join(cali_dir, "rajaperf-polybench-complexity.cali")
+
+    shutil.copy(cali_file, str(tmpdir))
+    tmpfile = os.path.join(str(tmpdir), "rajaperf-polybench-complexity.cali")
+
+    return tmpfile
