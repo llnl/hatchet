@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import json
 import subprocess
 import numpy as np
 
@@ -11,7 +12,9 @@ import sys
 
 from hatchet import GraphFrame
 from hatchet.readers.caliper_reader import CaliperReader
+from hatchet.readers.caliper_native_reader import CaliperNativeReader
 from hatchet.util.executable import which
+from pandas.api.types import is_string_dtype
 
 caliperreader_avail = True
 try:
@@ -59,7 +62,7 @@ def test_graphframe(lulesh_caliper_json):
         elif col in ("nid", "rank"):
             assert gf.dataframe[col].dtype == np.int64
         elif col in ("name", "node"):
-            assert gf.dataframe[col].dtype == object
+            assert is_string_dtype(gf.dataframe[col].dtype)
 
     # TODO: add tests to confirm values in dataframe
 
@@ -118,6 +121,140 @@ def test_lulesh_json_stream(lulesh_caliper_cali):
     gf = GraphFrame.from_caliper(cali_json.stdout, node_ordering=False)
 
     assert len(gf.dataframe.groupby("name")) == 18
+
+
+# Query used by the from_caliper documentation examples. It must work for
+# files recorded with any Caliper version (see issue #161).
+docs_cali_query = (
+    "let sum#time.duration=scale(sum#time.duration.ns,1e-9) "
+    "select path,"
+    "sum(sum#time.duration) as time,"
+    'inclusive_sum(sum#time.duration) as "time (inc)",'
+    'min(aggregate.slot) as "Node order" '
+    "group by path format json-split"
+)
+
+
+def names_in_order(gf):
+    """Node names in the order in which hatchet traverses (and prints) them."""
+    return [node.frame["name"] for node in gf.graph.traverse()]
+
+
+def test_from_caliper_without_node_order_column(lulesh_caliper_json):
+    """With the default node_ordering=True, data without a "Node order" column
+    falls back to the default ordering with a warning instead of failing."""
+    with pytest.warns(UserWarning, match="Node order"):
+        gf = GraphFrame.from_caliper(str(lulesh_caliper_json))
+    expected = GraphFrame.from_caliper(str(lulesh_caliper_json), node_ordering=False)
+
+    assert gf.graph.node_ordering is False
+    assert names_in_order(gf) == names_in_order(expected)
+    assert gf.dataframe["time"].tolist() == expected.dataframe["time"].tolist()
+
+
+def test_from_caliper_node_order_column_position(caliper_ordered_json, tmpdir):
+    """The "Node order" column is found by name, wherever cali-query puts it,
+    and does not rely on the rows being in node order."""
+    expected = GraphFrame.from_caliper(str(caliper_ordered_json))
+
+    with open(str(caliper_ordered_json)) as f:
+        data = json.load(f)
+    # put a metric first and "Node order" last, and reverse the rows
+    perm = [
+        data["columns"].index(col) for col in ("time", "path", "mpi.rank", "Node order")
+    ]
+    for key in ("columns", "column_metadata"):
+        data[key] = [data[key][i] for i in perm]
+    data["data"] = [[row[i] for i in perm] for row in reversed(data["data"])]
+
+    moved = tmpdir.join("node-order-last.json")
+    moved.write(json.dumps(data))
+    gf = GraphFrame.from_caliper(str(moved))
+
+    assert gf.graph.node_ordering is True
+    assert names_in_order(gf) == names_in_order(expected)
+    assert (
+        gf.dataframe[["name", "time"]].values.tolist()
+        == expected.dataframe[["name", "time"]].values.tolist()
+    )
+    assert "Node order" not in gf.dataframe.columns
+    assert "Node order" not in gf.exc_metrics + gf.inc_metrics
+
+
+def test_from_caliper_no_hierarchy_column(tmpdir):
+    """Data without a hierarchy column raises a ValueError (no sys.exit)."""
+    # what cali-query returns for "group by function" on files recorded with
+    # Caliper >= 2.10, where function annotations are recorded as "region"
+    no_path = tmpdir.join("no-hierarchy.json")
+    no_path.write(
+        json.dumps(
+            {
+                "data": [[None]],
+                "columns": ["sum#sum#time.duration"],
+                "column_metadata": [{"is_value": True}],
+                "nodes": [],
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="group by 'path'"):
+        GraphFrame.from_caliper(str(no_path))
+
+
+@pytest.mark.skipif(not which("cali-query"), reason="needs cali-query to be in path")
+def test_from_caliper_docs_query_old_caliper(lulesh_caliper_cali):
+    """The documented query works on a file recorded with Caliper < 2.10."""
+    with pytest.warns(UserWarning, match="Node order"):
+        gf = GraphFrame.from_caliper(str(lulesh_caliper_cali), docs_cali_query)
+
+    # "group by path" also includes the lulesh.cycle loop region
+    assert len(gf.graph) == 19
+    assert "lulesh.cycle" in gf.dataframe["name"].values
+    assert gf.exc_metrics == ["time"]
+    assert gf.inc_metrics == ["time (inc)"]
+
+
+@pytest.mark.skipif(not which("cali-query"), reason="needs cali-query to be in path")
+def test_from_caliper_query_region_annotations(caliper_ordered_cali):
+    """Query a file recorded with Caliper >= 2.10, which records functions as
+    "region" and the node order as aggregate.slot."""
+    old_query = (
+        "select function,sum(sum#inclusive#sum#time.duration) "
+        "group by function format json-split"
+    )
+    with pytest.raises(ValueError, match="No hierarchy column"):
+        GraphFrame.from_caliper(str(caliper_ordered_cali), old_query)
+
+    query = (
+        "select path,"
+        'sum(sum#inclusive#sum#time.duration) as "time (inc)",'
+        'min(min#min#aggregate.slot) as "Node order" '
+        "group by path format json-split"
+    )
+    gf = GraphFrame.from_caliper(str(caliper_ordered_cali), query)
+
+    assert gf.graph.node_ordering is True
+    assert names_in_order(gf) == [
+        "main",
+        "lulesh.cycle",
+        "TimeIncrement",
+        "LagrangeLeapFrog",
+        "LagrangeNodal",
+        "CalcForceForNodes",
+        "CalcVolumeForceForElems",
+        "IntegrateStressForElems",
+        "CalcHourglassControlForElems",
+        "CalcFBHourglassForceForElems",
+        "LagrangeElements",
+        "CalcLagrangeElements",
+        "CalcKinematicsForElems",
+        "CalcQForElems",
+        "CalcMonotonicQForElems",
+        "ApplyMaterialPropertiesForElems",
+        "EvalEOSForElems",
+        "CalcEnergyForElems",
+        "CalcTimeConstraintsForElems",
+    ]
 
 
 @pytest.mark.skipif(sys.version_info > (3, 8), reason="Temporarily allow this to fail.")
@@ -197,7 +334,7 @@ def test_graphframe_native_lulesh_from_file(lulesh_caliper_cali):
         elif col in ("nid", "rank"):
             assert gf.dataframe[col].dtype == np.float64
         elif col in ("name", "node"):
-            assert gf.dataframe[col].dtype == object
+            assert is_string_dtype(gf.dataframe[col].dtype)
 
     assert type(gf.metadata["cali.channel"]) == str
     assert type(gf.metadata["cali.caliper.version"]) == str
@@ -223,7 +360,7 @@ def test_graphframe_native_lulesh_from_caliperreader(lulesh_caliper_cali):
         elif col in ("nid", "rank"):
             assert gf.dataframe[col].dtype == np.float64
         elif col in ("name", "node"):
-            assert gf.dataframe[col].dtype == object
+            assert is_string_dtype(gf.dataframe[col].dtype)
 
 
 def test_graphframe_native_lulesh_from_file_node_order(caliper_ordered_cali):
@@ -844,6 +981,28 @@ def test_inclusive_time_calculation(lulesh_caliper_json):
     )
 
 
+def test_inclusive_time_calculation_multi_rank(caliper_multi_rank):
+    """Validate update_inclusive_columns() on a native multi-rank profile.
+
+    This used to raise an AttributeError, see
+    https://github.com/LLNL/hatchet/issues/106.
+    """
+    gf = GraphFrame.from_caliperreader(caliper_multi_rank)
+    gf.update_inclusive_columns()
+
+    # the inclusive time of a (node, rank) is the exclusive time of all the
+    # rows of all the nodes in its subgraph (each counted once) for that rank
+    df = gf.dataframe.reset_index()
+    nids = df["node"].map(lambda n: n._hatchet_nid)
+    for node in gf.graph.traverse():
+        subgraph = nids.isin([n._hatchet_nid for n in node.traverse()])
+        expected = df[subgraph].groupby("rank")["time"].sum(min_count=1)
+        actual = df[nids == node._hatchet_nid]
+        assert np.allclose(
+            actual["time (inc)"], expected.reindex(actual["rank"]), equal_nan=True
+        )
+
+
 def test_sw4_cuda_from_caliperreader(sw4_caliper_cuda_activity_profile_cali):
     gf = GraphFrame.from_caliperreader(sw4_caliper_cuda_activity_profile_cali)
 
@@ -858,7 +1017,7 @@ def test_sw4_cuda_from_caliperreader(sw4_caliper_cuda_activity_profile_cali):
         elif col in "rank":
             assert gf.dataframe[col].dtype == np.int64
         elif col in "name":
-            assert gf.dataframe[col].dtype == object
+            assert is_string_dtype(gf.dataframe[col].dtype)
 
     for col in gf.exc_metrics + gf.inc_metrics:
         assert col in gf.dataframe.columns
@@ -886,6 +1045,212 @@ def test_sw4_cuda_summary_from_caliperreader(
     assert type(gf.metadata["cali.channel"]) == str
 
 
+class _FakeCaliperAttribute:
+    def __init__(self, attr_type, is_value=False, alias=None):
+        self._attr_type = attr_type
+        self._is_value = is_value
+        self._alias = alias
+
+    def attribute_type(self):
+        return self._attr_type
+
+    def is_value(self):
+        return self._is_value
+
+    def get(self, key):
+        if key == "attribute.alias":
+            return self._alias
+        return None
+
+
+class _FakeCaliperReader:
+    def __init__(self, records, attributes):
+        self.records = records
+        self.globals = {}
+        self._attributes = attributes
+
+    def attribute(self, name):
+        return self._attributes[name]
+
+
+def test_rocm_kernel_records_merge_on_single_kernel_node():
+    kernel_name = "void RAJA::launch..."
+    fake_reader = _FakeCaliperReader(
+        records=[
+            {
+                "path": ["hipLaunchKernel", "|-"],
+                "rocm.activity": "KERNEL_DISPATCH_COMPLETE",
+                "rocm.kernel.name": kernel_name,
+                "time.duration": 5.0,
+            },
+            {
+                "path": ["hipLaunchKernel", "|-"],
+                "rocm.kernel.name": kernel_name,
+                "SQ_INSTS": 42.0,
+            },
+            {
+                "path": ["hipLaunchKernel", "|-"],
+                "MaxPerfectLoopDimensions": 2,
+            },
+        ],
+        attributes={
+            "path": _FakeCaliperAttribute("string"),
+            "rocm.activity": _FakeCaliperAttribute("string"),
+            "rocm.kernel.name": _FakeCaliperAttribute("string"),
+            "time.duration": _FakeCaliperAttribute("double", is_value=True),
+            "SQ_INSTS": _FakeCaliperAttribute("double", is_value=True),
+            "MaxPerfectLoopDimensions": _FakeCaliperAttribute("int", is_value=True),
+        },
+    )
+
+    gf = CaliperNativeReader(
+        fake_reader, native=True, string_attributes=[], node_ordering=False
+    ).read()
+
+    df = gf.dataframe.reset_index()
+
+    kernel_rows = df[df["name"] == kernel_name]
+    assert len(kernel_rows) == 1
+    assert kernel_rows.iloc[0]["SQ_INSTS"] == 42.0
+    assert kernel_rows.iloc[0]["MaxPerfectLoopDimensions"] == 2
+    assert kernel_rows.iloc[0]["time.duration"] == 5.0
+
+    # The "|-" placeholder from the record path is kept as the kernel's parent
+    # (hipLaunchKernel -> |- -> kernel), and the kernel's metrics stay on the
+    # kernel node instead of being aggregated into its parents.
+    assert len(df) == 3
+    kernel_node = kernel_rows.iloc[0]["node"]
+    assert [p.frame["name"] for p in kernel_node.parents] == ["|-"]
+    placeholder = kernel_node.parents[0]
+    assert [p.frame["name"] for p in placeholder.parents] == ["hipLaunchKernel"]
+    parent_rows = df[df["name"] != kernel_name]
+    metrics = ["time.duration", "SQ_INSTS", "MaxPerfectLoopDimensions"]
+    assert (parent_rows[metrics] == 0).to_numpy().all()
+
+
+def test_rocm_kernel_records_merge_with_mpi_rank():
+    """The kernel dispatch and counter records of a kernel give a single row per
+    rank when the records carry mpi.rank, as in an rocm-activity-profile with
+    rocm.counters from an MPI run (see LLNL/thicket#277).
+    """
+    kernel_name = "void RAJA::launch..."
+    records = []
+    for rank in (0, 1):
+        records += [
+            {
+                "path": ["main", "hipLaunchKernel"],
+                "mpi.rank": rank,
+                "time": 1.0 + rank,
+            },
+            {
+                "path": ["main", "hipLaunchKernel"],
+                "rocm.activity": "KERNEL_DISPATCH_COMPLETE",
+                "rocm.kernel.name": kernel_name,
+                "mpi.rank": rank,
+                "time (gpu)": 5.0 + rank,
+            },
+            {
+                "path": ["main", "hipLaunchKernel"],
+                "rocm.kernel.name": kernel_name,
+                "mpi.rank": rank,
+                "SQ_INSTS": 42.0 + rank,
+            },
+        ]
+    fake_reader = _FakeCaliperReader(
+        records=records,
+        attributes={
+            "path": _FakeCaliperAttribute("string"),
+            "rocm.activity": _FakeCaliperAttribute("string"),
+            "rocm.kernel.name": _FakeCaliperAttribute("string"),
+            "mpi.rank": _FakeCaliperAttribute("int", is_value=True),
+            "time": _FakeCaliperAttribute("double", is_value=True),
+            "time (gpu)": _FakeCaliperAttribute("double", is_value=True),
+            "SQ_INSTS": _FakeCaliperAttribute("double", is_value=True),
+        },
+    )
+
+    gf = CaliperNativeReader(
+        fake_reader, native=True, string_attributes=[], node_ordering=False
+    ).read()
+
+    assert gf.dataframe.index.names == ["node", "rank"]
+    assert gf.dataframe.index.is_unique
+
+    df = gf.dataframe.reset_index()
+
+    kernel_rows = df[df["name"] == kernel_name].sort_values("rank")
+    assert kernel_rows["rank"].tolist() == [0, 1]
+    assert kernel_rows["time (gpu)"].tolist() == [5.0, 6.0]
+    assert kernel_rows["SQ_INSTS"].tolist() == [42.0, 43.0]
+
+    launch_rows = df[df["name"] == "hipLaunchKernel"].sort_values("rank")
+    assert launch_rows["time"].tolist() == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("level", ["loop.start_iteration", "sample.iteration"])
+def test_timeseries_missing_observations(native, level):
+    """Missing samples stay NaN; recorded zeros and metric aliases are preserved."""
+    reader = _FakeCaliperReader(
+        records=[
+            {"path": ["main"], "memory": 679, "power": 389.0},
+            {"path": ["main", "cycle"], level: 0, "memory": 743, "power": 0.0},
+            {"path": ["main", "cycle"], level: 1, "memory": 744, "power": 392.0},
+            {"path": ["main", "optional"], level: 1, "memory": 0, "power": 17.0},
+            {"path": ["main", "cycle"], level: 2, "memory": 745},
+            {"path": ["main", "cycle"], level: 3, "memory": 746, "power": 394.0},
+            {"path": ["main", "optional"], level: 3, "memory": 747, "power": 18.0},
+        ],
+        attributes={
+            level: _FakeCaliperAttribute("uint", is_value=True),
+            "memory": _FakeCaliperAttribute("uint", is_value=True, alias="Memory"),
+            "power": _FakeCaliperAttribute("double", is_value=True, alias="Power"),
+        },
+    )
+
+    frames = GraphFrame.from_timeseries(reader, level=level, native=native)
+    assert len(frames) == 4
+    memory = "memory" if native else "Memory"
+    power = "power" if native else "Power"
+    expected = {
+        "main": ([679, np.nan, np.nan, np.nan], [389, np.nan, np.nan, np.nan]),
+        "cycle": ([743, 744, 745, 746], [0, 392, np.nan, 394]),
+        "optional": ([np.nan, 0, np.nan, 747], [np.nan, 17, np.nan, 18]),
+    }
+    tables = [gf.dataframe.set_index("name") for gf in frames]
+    for iteration, table in enumerate(tables):
+        assert set(table.index) == set(expected)
+        assert table.loc["cycle", level] == iteration
+    for name, (memory_values, power_values) in expected.items():
+        np.testing.assert_equal(
+            [table.loc[name, memory] for table in tables], memory_values
+        )
+        np.testing.assert_equal(
+            [table.loc[name, power] for table in tables], power_values
+        )
+
+
+def test_native_missing_nodes_and_ranks_remain_zero():
+    """Ordinary profiles still zero-fill intermediate nodes and missing ranks."""
+    reader = _FakeCaliperReader(
+        records=[
+            {"path": ["main", "left"], "mpi.rank": 0, "time.duration": 4.0},
+            {"path": ["main", "right"], "mpi.rank": 1, "time.duration": 8.0},
+        ],
+        attributes={
+            "mpi.rank": _FakeCaliperAttribute("uint", is_value=True),
+            "time.duration": _FakeCaliperAttribute("double", is_value=True),
+        },
+    )
+    gf = GraphFrame.from_caliperreader(reader, native=True)
+    table = gf.dataframe.reset_index().set_index(["name", "rank"])
+    assert len(table) == 6
+    for name, expected in {"main": [0, 0], "left": [4, 0], "right": [0, 8]}.items():
+        np.testing.assert_equal(
+            [table.loc[(name, rank), "time.duration"] for rank in (0, 1)], expected
+        )
+
+
 def test_graphframe_timeseries_lulesh_from_file(caliper_timeseries_cali):
     """Sanity check the timeseries Caliper reader by examining a known input."""
 
@@ -904,7 +1269,7 @@ def test_graphframe_timeseries_lulesh_from_file(caliper_timeseries_cali):
         elif col in ("nid", "rank"):
             assert gf.dataframe[col].dtype == np.float64
         elif col in ("name", "node"):
-            assert gf.dataframe[col].dtype == object
+            assert is_string_dtype(gf.dataframe[col].dtype)
 
     assert type(gf.metadata["cali.channel"]) == str
     assert type(gf.metadata["cali.caliper.version"]) == str
@@ -952,3 +1317,22 @@ def test_flat_profile_sampling(caliper_hatchet_sample_profile):
             sorted_df.reset_index()["name"],
         )
     )
+
+
+def test_sampling_profile_one_row_per_node(caliper_hatchet_sample_profile):
+    gf = GraphFrame.from_caliperreader(caliper_hatchet_sample_profile)
+
+    # every graph node has exactly one row, including call-path nodes that
+    # were never sampled themselves (GitHub issue #162)
+    assert gf.dataframe.index.is_unique
+    assert set(gf.graph.traverse()) == set(gf.dataframe.index)
+
+    # these look up every graph node in the dataframe, and used to raise KeyError
+    gf.tree()
+    gf.to_flamegraph()
+
+    # with one row per node, the default drop_index_levels() (mean) gives the
+    # same flat profile as np.sum
+    gf.drop_index_levels()
+    flat = gf.dataframe.groupby("name")["count"].sum().sort_values(ascending=False)
+    assert flat.iloc[0:4].tolist() == [5028, 4173, 4114, 3800]
