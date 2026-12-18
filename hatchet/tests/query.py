@@ -1278,6 +1278,26 @@ def test_leaf_query(small_mock2):
     ) == sorted(nonleaves)
 
 
+def test_string_dialect_untyped_predicate_first(mock_graph_literal):
+    gf = GraphFrame.from_literal(mock_graph_literal)
+    engine = QueryEngine()
+
+    def run(where, match="MATCH (p)"):
+        query = parse_string_dialect("{} WHERE {}".format(match, where))
+        return sorted(engine.apply(query, gf.graph, gf.dataframe))
+
+    expected = run('p."time (inc)" > 5 AND p IS LEAF')
+    assert expected
+    assert run('p IS LEAF AND p."time (inc)" > 5') == expected
+    assert run('p."depth" = -1 AND p."time (inc)" > 5') == expected
+    assert run('p."name" IS NOT NONE AND p IS LEAF AND p."time (inc)" > 5') == expected
+    # Per node: q's first predicate is untyped even though the clause starts typed
+    two = 'MATCH (".", p)->(q)'
+    assert run('p."time (inc)" > 50 AND q IS LEAF AND q."time" >= 5', two) == run(
+        'p."time (inc)" > 50 AND q."time" >= 5 AND q IS LEAF', two
+    )
+
+
 def test_object_dialect_all_mode(tau_profile_dir):
     gf = GraphFrame.from_tau(tau_profile_dir)
     engine = QueryEngine()
