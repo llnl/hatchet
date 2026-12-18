@@ -12,7 +12,7 @@ import sys
 
 from hatchet import GraphFrame
 from hatchet.readers.caliper_reader import CaliperReader
-from hatchet.readers.caliper_native_reader import CaliperNativeReader
+from hatchet.readers.caliper_native_reader import CaliperNativeReader, _merge_function
 from hatchet.util.executable import which
 from pandas.api.types import is_string_dtype
 
@@ -1336,3 +1336,87 @@ def test_sampling_profile_one_row_per_node(caliper_hatchet_sample_profile):
     gf.drop_index_levels()
     flat = gf.dataframe.groupby("name")["count"].sum().sort_values(ascending=False)
     assert flat.iloc[0:4].tolist() == [5028, 4173, 4114, 3800]
+
+
+def _rajaperf_rows(gf):
+    df = gf.dataframe.reset_index()
+    return {row["name"]: row for _, row in df.iterrows()}
+
+
+def test_string_attribute_merge_keeps_max_reduced_metrics(
+    caliper_rajaperf_string_attr_cali,
+):
+    """Metrics Caliper reduced with max (any#any#max#...) are merged with max, not
+    summed, when a node has one record per string-attribute value."""
+    gf = GraphFrame.from_caliperreader(
+        caliper_rajaperf_string_attr_cali, string_attributes=["Complexity"]
+    )
+    rows = _rajaperf_rows(gf)
+
+    for name in ("RAJAPerf", "Polybench"):
+        assert rows[name]["ProblemSize"] == 10000
+        assert rows[name]["Reps"] == max(
+            rows["Polybench_ADI"]["Reps"], rows["Polybench_GEMM"]["Reps"]
+        )
+        assert rows[name]["MaxPerfectLoopDimensions"] == max(
+            rows["Polybench_ADI"]["MaxPerfectLoopDimensions"],
+            rows["Polybench_GEMM"]["MaxPerfectLoopDimensions"],
+        )
+
+
+@pytest.mark.parametrize(
+    "column, expected",
+    [
+        ("any#any#max#ProblemSize", 200256),  # RAJAPerf develop
+        ("any#min#max#ProblemSize", 200256),  # innermost op decides
+        ("max#sum#rc.count", 400065),
+        ("min#inclusive#sum#time.duration", 400065),
+        ("sum#scale#sum#time.duration.ns", 400065),
+        ("min#min#aggregate.slot", 199809),
+        ("avg.count#inclusive#sum#time.duration", 200256),  # ranks, not summed
+        ("any#Iterations", 199809),
+        ("ProblemSize", 400065),  # no operation prefix: summed as before
+    ],
+)
+def test_merge_function_uses_innermost_cali_op(column, expected):
+    import pandas as pd
+
+    assert _merge_function(column)(pd.Series([199809, 200256])) == expected
+
+
+def test_string_attribute_merge_keeps_max_reduced_metrics_per_rank():
+    """With per-rank records (mpi.rank), a region split into one record per
+    string-attribute value is merged per rank: times add up, while max-reduced
+    metrics take the max instead of being summed."""
+    records = []
+    for rank in (0, 1):
+        for cx, t, ps in (("N", 1.0, 200256), ("N^(3/2)", 2.0, 199809)):
+            records.append(
+                {
+                    "path": ["RAJAPerf", "Polybench"],
+                    "Complexity": cx,
+                    "mpi.rank": rank,
+                    "time": t + rank,
+                    "any#any#max#ProblemSize": ps,
+                }
+            )
+    fake_reader = _FakeCaliperReader(
+        records=records,
+        attributes={
+            "path": _FakeCaliperAttribute("string"),
+            "Complexity": _FakeCaliperAttribute("string"),
+            "mpi.rank": _FakeCaliperAttribute("int", is_value=True),
+            "time": _FakeCaliperAttribute("double", is_value=True),
+            "any#any#max#ProblemSize": _FakeCaliperAttribute("int", is_value=True),
+        },
+    )
+
+    gf = CaliperNativeReader(
+        fake_reader, native=True, string_attributes=["Complexity"], node_ordering=False
+    ).read()
+
+    assert gf.dataframe.index.is_unique
+    df = gf.dataframe.reset_index()
+    rows = df[df["name"] == "Polybench"].sort_values("rank")
+    assert rows["time"].tolist() == [3.0, 5.0]
+    assert rows["any#any#max#ProblemSize"].tolist() == [200256, 200256]
